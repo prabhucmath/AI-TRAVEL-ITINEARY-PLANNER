@@ -1,0 +1,214 @@
+# This setup collects container logs on every Kubernetes node and sends them to Logstash,
+# adding metadata for better search and analysis.
+
+# --- Filebeat ConfigMap: holds the Filebeat configuration in Kubernetes so pods can use it ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: filebeat-config                     # Name of this ConfigMap resource
+  namespace: logging                        # Namespace for the logging components
+  labels:
+    k8s-app: filebeat                      # Arbitrary label for easy identification and selection
+data:
+  filebeat.yml: |-
+    # Main Filebeat configuration file (YAML syntax)
+
+    filebeat.inputs:
+    - type: container                       # Input: collect container logs from log files
+      paths:
+        - /var/log/containers/*.log         # Path to container logs on each node
+      processors:
+        - add_kubernetes_metadata:          # Add Kubernetes pod and container metadata to logs
+            host: ${NODE_NAME}              # Use the current node name injected via environment variable
+            matchers:
+            - logs_path:
+                logs_path: "/var/log/containers/"  # Match logs under this path for metadata enrichment
+
+    processors:
+      - add_cloud_metadata:                  # Add cloud environment metadata if running in a cloud
+      - add_host_metadata:                   # Add metadata about the host machine/node
+
+    # Output destination: Send collected logs to Logstash
+    output.logstash:
+      hosts: ["logstash.logging.svc.cluster.local:5044"]  # Logstash service URL inside Kubernetes
+
+# --- Filebeat DaemonSet: runs Filebeat on every Kubernetes node to collect logs ---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: filebeat                           # DaemonSet name
+  namespace: logging                       # Namespace to deploy Filebeat pods
+  labels:
+    k8s-app: filebeat                     # Label for pod selection
+spec:
+  selector:
+    matchLabels:
+      k8s-app: filebeat                   # Select pods with this label for this DaemonSet
+  template:
+    metadata:
+      labels:
+        k8s-app: filebeat                 # Label pods with this identifier
+    spec:
+      serviceAccountName: filebeat        # Use this ServiceAccount for permissions
+      terminationGracePeriodSeconds: 30  # Seconds to wait on shutdown before force killing pod
+      hostNetwork: true                   # Filebeat uses host's network stack to access logs properly
+      dnsPolicy: ClusterFirstWithHostNet # DNS policy suitable for hostNetwork=true pods
+      containers:
+      - name: filebeat
+        image: docker.elastic.co/beats/filebeat:7.17.28  # Filebeat Docker image and version to use
+        args: [
+          "-c", "/etc/filebeat.yml",      # Specify config file path inside container
+          "-e",                          # Log output to stderr (good practice for containers)
+        ]
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName   # Pass the node name to Filebeat via environment variable
+        securityContext:
+          runAsUser: 0                   # Run container as root to access host log files
+          # For OpenShift users, you may uncomment privileged for broader permissions
+          #privileged: true
+        resources:
+          limits:
+            memory: 200Mi               # Max memory allocation allowed for the container
+          requests:
+            cpu: 100m                   # Minimum CPU reserved for container
+            memory: 100Mi               # Minimum memory reserved for container
+        volumeMounts:
+        - name: config
+          mountPath: /etc/filebeat.yml   # Mount ConfigMap as file in container FS
+          readOnly: true                 # Do not allow container to modify ConfigMap files
+          subPath: filebeat.yml          # Mount only the specific config file
+        - name: data
+          mountPath: /usr/share/filebeat/data  # Store Filebeat registry data (log read offsets, etc.)
+        - name: varlibdockercontainers
+          mountPath: /var/lib/docker/containers  # Mount Docker containers logs from host (read-only)
+          readOnly: true
+        - name: varlog
+          mountPath: /var/log              # Mount host's /var/log directory containing system logs
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          defaultMode: 0640           # File permissions for mounted files
+          name: filebeat-config       # Reference to ConfigMap resource
+      - name: varlibdockercontainers
+        hostPath:
+          path: /var/lib/docker/containers  # Bind host Docker logs directory to pod
+      - name: varlog
+        hostPath:
+          path: /var/log                    # Bind host log directory to pod
+      - name: data
+        hostPath:
+          # Stores Filebeat's registry data to prevent duplicate log shipping on restart
+          path: /var/lib/filebeat-data
+          type: DirectoryOrCreate         # Create directory if missing on host
+
+# --- RBAC section: defines permissions required by Filebeat to read cluster state and enrich logs ---
+
+# Define the ServiceAccount under which Filebeat pods run
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: filebeat                       # Matches serviceAccountName in DaemonSet spec
+  namespace: logging                   # Namespace holding the SA and Filebeat pods
+  labels:
+    k8s-app: filebeat
+
+# ClusterRole: grants Filebeat broad permissions at the cluster level to read nodes, pods, namespaces, etc.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: filebeat
+  labels:
+    k8s-app: filebeat
+rules:
+- apiGroups: [""]                    # Core API group
+  resources:
+    - namespaces
+    - pods
+    - nodes
+  verbs:
+    - get
+    - watch
+    - list                           # Grant permissions to read/list/watch these resources
+- apiGroups: ["apps"]
+  resources:
+    - replicasets
+  verbs: ["get", "list", "watch"]
+
+# ClusterRoleBinding: Attach the ClusterRole above to the Filebeat ServiceAccount to effect permissions
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: filebeat
+subjects:
+- kind: ServiceAccount
+  name: filebeat
+  namespace: logging              # Link to service account namespace
+roleRef:
+  kind: ClusterRole
+  name: filebeat
+  apiGroup: rbac.authorization.k8s.io
+
+# Role: Namespace-specific permissions for leases (coordination leader election)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: filebeat
+  namespace: logging
+  labels:
+    k8s-app: filebeat
+rules:
+- apiGroups:
+    - coordination.k8s.io
+  resources:
+    - leases
+  verbs: ["get", "create", "update"]
+
+# Role: Permissions for accessing kubeadm config maps (to retrieve cluster config info)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: filebeat-kubeadm-config
+  namespace: logging
+  labels:
+    k8s-app: filebeat
+rules:
+- apiGroups: [""]
+  resources:
+    - configmaps
+  resourceNames:
+    - kubeadm-config
+  verbs: ["get"]
+
+# RoleBinding: Attach role permissions in the namespace to the Filebeat ServiceAccount
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: filebeat
+  namespace: logging
+subjects:
+- kind: ServiceAccount
+  name: filebeat
+  namespace: logging
+roleRef:
+  kind: Role
+  name: filebeat
+  apiGroup: rbac.authorization.k8s.io
+
+# RoleBinding: Attach kubeadm-config access role to the Filebeat ServiceAccount
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: filebeat-kubeadm-config
+  namespace: logging
+subjects:
+- kind: ServiceAccount
+  name: filebeat
+  namespace: logging
+roleRef:
+  kind: Role
+  name: filebeat-kubeadm-config
+  apiGroup: rbac.authorization.k8s.io

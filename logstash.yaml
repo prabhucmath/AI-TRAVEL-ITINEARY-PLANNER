@@ -1,0 +1,93 @@
+# ------------------------------------------------------------------------------
+# Logstash ConfigMap - stores Logstash pipeline config as a Kubernetes object.
+# ------------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logstash-config       # Name of the ConfigMap, must match volume reference below
+  namespace: logging          # The namespace for logging-related resources
+data:
+  logstash.conf: |
+    #################################################################
+    # Logstash Pipeline Configuration File: logstash.conf
+    #
+    # Logstash pipelines consist of three main sections:
+    #   1. input  - How data enters Logstash (beats, HTTP, Kafka, etc.)
+    #   2. filter - Optional processing/transformation steps (grok, mutate, etc.)
+    #   3. output - Where processed data goes (Elasticsearch, files, etc.)
+    #
+    # Beats: Filebeat uses 'beats' protocol to send logs to Logstash.
+    # This is a minimal config suitable as a starting point!
+    #################################################################
+
+    input {
+      beats {
+        port => 5044                          # Listen for 'beats' input (from Filebeat) on this port
+      }
+    }
+
+    filter {
+      # (Optional) Add processing here, e.g. parse fields, add tags, drop events, etc.
+      # This block is empty, meaning logs pass through unmodified.
+    }
+
+    output {
+      elasticsearch {
+        hosts => ["http://elasticsearch.logging.svc.cluster.local:9200"]   # Destination Elasticsearch URL
+        index => "filebeat-%{+YYYY.MM.dd}"                                 # Daily index naming pattern
+        # You can adjust index patterns or add authentication settings
+      }
+      # Additional outputs (e.g. file, stdout) can go here if desired.
+    }
+
+# ------------------------------------------------------------------------------
+# Logstash Deployment - Defines how Logstash runs in Kubernetes
+# ------------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logstash                # Name of this deployment (also used for service and selectors)
+  namespace: logging
+spec:
+  replicas: 1                   # One Logstash pod (single replica); scale up for HA
+  selector:
+    matchLabels:
+      app: logstash             # Select pods with this label
+  template:
+    metadata:
+      labels:
+        app: logstash           # Pods receive this label for service matching
+    spec:
+      containers:
+      - name: logstash
+        image: docker.elastic.co/logstash/logstash:7.17.0 # Official Logstash image and version
+        ports:
+        - containerPort: 5044    # Port for beats input (must match input block)
+        - containerPort: 9600    # Default monitoring HTTP API port for Logstash
+        volumeMounts:
+        - name: config-volume
+          mountPath: /usr/share/logstash/pipeline/logstash.conf # Where Logstash expects its pipeline config file
+          subPath: logstash.conf              # Mount only the config file from ConfigMap
+      volumes:
+      - name: config-volume
+        configMap:
+          name: logstash-config
+          items:
+          - key: logstash.conf
+            path: logstash.conf              # Map ConfigMap-key -> file seen inside container
+
+# ------------------------------------------------------------------------------
+# Logstash Service - Makes Logstash accessible to Filebeat and others in-cluster
+# ------------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: logstash                    # Service name (used by Filebeat 'hosts:' setting)
+  namespace: logging
+spec:
+  selector:
+    app: logstash                   # Select the pods deployed above (matching this label)
+  ports:
+    - protocol: TCP
+      port: 5044                    # External port (cluster level)
+      targetPort: 5044              # Internal container port (must match 'beats' input port)
